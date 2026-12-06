@@ -803,6 +803,9 @@ abstract final class Pref {
   static bool get enableHA =>
       _setting.get(SettingBoxKey.enableHA, defaultValue: true);
 
+  static bool get androidHdrSurface =>
+      _setting.get(SettingBoxKey.androidHdrSurface, defaultValue: false);
+
   static Set<int> get danmakuBlockType => Set<int>.from(
     _setting.get(SettingBoxKey.danmakuBlockType, defaultValue: const <int>{}),
   );
