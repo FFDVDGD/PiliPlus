@@ -647,7 +647,7 @@ class _AndroidSurfaceVideoState extends State<AndroidSurfaceVideo> {
                   height: rect.height / _devicePixelRatio,
                   child: Stack(
                     children: [
-                      Texture(
+                      _NonRasterizableTexture(
                         textureId: id,
                         filterQuality: widget.filterQuality,
                       ),
@@ -696,4 +696,73 @@ class _AndroidSurfaceVideoState extends State<AndroidSurfaceVideo> {
       },
     );
   }
+}
+
+/// A [Texture] widget whose [TextureLayer] reports `supportsRasterization() ==
+/// false` so permissive [SnapshotWidget]s (such as Material's
+/// `ZoomPageTransitionsBuilder`) skip synchronous `OffsetLayer.toImageSync()`.
+///
+/// On Android Skia, mounting a Hybrid Composition `PlatformView` temporarily
+/// merges the raster task runner onto the UI thread. Calling `Scene.toImageSync`
+/// while merged runs `DlDeferredImageGPUSkia::ImageWrapper::SnapshotDisplayList`
+/// inline during `drawFrame()` and invokes `SurfaceTexture.updateTexImage()`
+/// before `MakeRenderContextCurrent()`, throwing a Java exception and triggering
+/// `Check failed: fml::jni::CheckException(env)` in Flutter's JNI layer.
+class _NonRasterizableTexture extends LeafRenderObjectWidget {
+  final int textureId;
+  final FilterQuality filterQuality;
+
+  const _NonRasterizableTexture({
+    required this.textureId,
+    this.filterQuality = FilterQuality.low,
+  });
+
+  @override
+  _NonRasterizableTextureBox createRenderObject(BuildContext context) {
+    return _NonRasterizableTextureBox(
+      textureId: textureId,
+      filterQuality: filterQuality,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _NonRasterizableTextureBox renderObject,
+  ) {
+    renderObject
+      ..textureId = textureId
+      ..filterQuality = filterQuality;
+  }
+}
+
+class _NonRasterizableTextureBox extends TextureBox {
+  _NonRasterizableTextureBox({
+    required super.textureId,
+    super.filterQuality,
+  });
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    context.addLayer(
+      _NonRasterizableTextureLayer(
+        rect: Rect.fromLTWH(offset.dx, offset.dy, size.width, size.height),
+        textureId: textureId,
+        freeze: freeze,
+        filterQuality: filterQuality,
+      ),
+    );
+  }
+}
+
+class _NonRasterizableTextureLayer extends TextureLayer {
+  _NonRasterizableTextureLayer({
+    required super.rect,
+    required super.textureId,
+    super.freeze,
+    super.filterQuality,
+  });
+
+  @override
+  bool supportsRasterization() => false;
 }
