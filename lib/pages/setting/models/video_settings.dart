@@ -28,6 +28,14 @@ List<SettingsModel> get videoSettings => [
     setKey: SettingBoxKey.enableHA,
     defaultVal: true,
   ),
+  if (Platform.isAndroid)
+    const SwitchModel(
+      title: 'HDR 硬件直通',
+      subtitle: '仅在播放 HDR/杜比视频时自动切换独立 SurfaceView 直出，SDR/超分/镜像自动走常规渲染',
+      leading: Icon(Icons.hdr_on_outlined),
+      setKey: SettingBoxKey.androidHdrSurface,
+      defaultVal: false,
+    ),
   const SwitchModel(
     title: '免登录1080P',
     subtitle: '免登录查看1080P视频',

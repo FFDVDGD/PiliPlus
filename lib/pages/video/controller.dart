@@ -749,6 +749,7 @@ class VideoDetailController extends GetxController
       volume: volume,
       autoFullScreenFlag: autoFullScreenFlag,
       rotate: _rotate,
+      isHdr: firstVideo.quality.isHdr,
     );
 
     if (isClosed) return;

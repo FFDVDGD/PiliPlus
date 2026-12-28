@@ -5,6 +5,9 @@ final class VideoQuality extends BaseQuality {
 
   const VideoQuality(super.code, super.desc, this.shortDesc);
 
+  bool get isHdr =>
+      code == hdr.code || code == dolbyVision.code || code == hdrVivid.code;
+
   @override
   String toString() => '${super.toString()}, shortDesc: $shortDesc';
 

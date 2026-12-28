@@ -27,6 +27,7 @@ import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/android_hdr_surface.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
 import 'package:PiliPlus/plugin/pl_player/widgets/screenshot_layout.dart';
@@ -732,6 +733,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Volume? volume,
     bool autoFullScreenFlag = false,
     int? rotate,
+    bool isHdr = false,
   }) async {
     try {
       _processing = true;
@@ -764,7 +766,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         return;
       }
       // 配置Player 音轨、字幕等等
-      await _createVideoController(dataSource, seekTo, volume, rotate);
+      await _createVideoController(
+        dataSource,
+        seekTo,
+        volume,
+        rotate,
+        isHdr: isHdr,
+      );
 
       if (_playerCount == 0) {
         _removeListeners();
@@ -821,6 +829,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         setting.put(SettingBoxKey.superResolutionType, type.index);
       }
     }
+    if (_videoController case final AndroidSurfaceVideoController hdrCtr) {
+      await hdrCtr.setShaderGpuFallback(type != SuperResolutionType.disable);
+    }
     pp ??= _videoPlayerController!;
     switch (type) {
       case SuperResolutionType.disable:
@@ -874,14 +885,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     assert(_videoController == null);
 
-    _videoController = await VideoController.create(
-      player,
-      configuration: VideoControllerConfiguration(
-        enableHardwareAcceleration: hwdec != null,
-        androidAttachSurfaceAfterVideoParameters: false,
-        hwdec: hwdec,
-      ),
+    final videoConfig = VideoControllerConfiguration(
+      enableHardwareAcceleration: hwdec != null,
+      androidAttachSurfaceAfterVideoParameters: false,
+      hwdec: hwdec,
     );
+    _videoController =
+        Platform.isAndroid &&
+            Pref.androidHdrSurface &&
+            hwdec != null &&
+            hwdec != 'no'
+        ? await AndroidSurfaceVideoController.create(
+            player,
+            configuration: videoConfig,
+          )
+        : await VideoController.create(
+            player,
+            configuration: videoConfig,
+          );
 
     if (Platform.isAndroid) {
       // Avoid sizing the surface using mpv's idle window between media loads.
@@ -903,8 +924,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     DataSource dataSource,
     Duration? seekTo,
     Volume? volume,
-    int? rotate,
-  ) async {
+    int? rotate, {
+    bool isHdr = false,
+  }) async {
     isBuffering.value = false;
     _heartDuration = 0;
     danmakuController?.clear();
@@ -924,6 +946,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (isAnim && superResolutionType.value != .disable) {
         await setShader();
       }
+    }
+
+    if (_videoController case final AndroidSurfaceVideoController hdrCtr) {
+      await hdrCtr.setHdrHint(isHdr);
     }
 
     final Map<String, String> extras = {
@@ -1188,7 +1214,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           // SmartDialog.showToast('视频加载错误, $event');
         }
       }),
+      if (_videoController case final AndroidSurfaceVideoController hdrCtr) ...[
+        flipX.listen(
+          (_) => hdrCtr.setFlipGpuFallback(flipX.value || flipY.value),
+        ),
+        flipY.listen(
+          (_) => hdrCtr.setFlipGpuFallback(flipX.value || flipY.value),
+        ),
+      ],
     ];
+    if (_videoController case final AndroidSurfaceVideoController hdrCtr) {
+      hdrCtr.setFlipGpuFallback(flipX.value || flipY.value);
+    }
   }
 
   /// 移除事件监听
@@ -1817,7 +1854,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_screenshotState > 0) return;
     _screenshotState = 1;
     SmartDialog.showToast('截图中');
-    final image = await videoPlayerController?.screenshot();
+    final image = switch (_videoController) {
+      final AndroidSurfaceVideoController hdrCtr
+          when hdrCtr.isUsingHdrSurface =>
+        await hdrCtr.takeScreenshot(),
+      _ => await videoPlayerController?.screenshot(),
+    };
     if (image != null) {
       SmartDialog.showToast('点击弹窗或按 Enter 保存截图');
       await showDialog(
