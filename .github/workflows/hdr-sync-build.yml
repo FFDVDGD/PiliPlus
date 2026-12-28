@@ -1,0 +1,312 @@
+name: HDR Auto-Sync & Android Build
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "上游同步目标（latest-release: 最新发行版/预览版，main: 上游 main 最新提交，custom: 指定 tag/SHA）"
+        required: true
+        default: "latest-release"
+        type: choice
+        options:
+          - latest-release
+          - main
+          - custom
+      custom_ref:
+        description: "当 target=custom 时填写上游 tag 或 commit SHA"
+        required: false
+        default: ""
+        type: string
+      force_build:
+        description: "即使该版本已发布仍强制重新编译"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: hdr-sync-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: bggRGjQaUbCoE/PiliPlus
+  HDR_BRANCH: feat/android-hdr-surface
+
+jobs:
+  check:
+    name: Check Upstream Updates
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      upstream_short: ${{ steps.resolve.outputs.upstream_short }}
+      upstream_count: ${{ steps.resolve.outputs.upstream_count }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      patch_hash: ${{ steps.resolve.outputs.patch_hash }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      build_time: ${{ steps.resolve.outputs.build_time }}
+      upstream_release_url: ${{ steps.resolve.outputs.upstream_release_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target upstream version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TARGET: ${{ github.event.inputs.target || 'latest-release' }}
+          INPUT_CUSTOM_REF: ${{ github.event.inputs.custom_ref || '' }}
+          INPUT_FORCE: ${{ github.event.inputs.force_build || 'false' }}
+        run: |
+          set -euo pipefail
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+          git fetch upstream --tags --force
+          git fetch origin "${HDR_BRANCH}"
+
+          BASE_SHA=$(git merge-base upstream/main "origin/${HDR_BRANCH}")
+          PATCH_HASH=$(git diff "${BASE_SHA}..origin/${HDR_BRANCH}" | sha256sum | cut -c1-12)
+
+          PRERELEASE="false"
+          UPSTREAM_RELEASE_URL="https://github.com/${UPSTREAM_REPO}"
+          BUILD_TIME=$(date -u +%s)
+
+          if [ "${INPUT_TARGET}" = "latest-release" ]; then
+            REL_JSON=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=1" --jq '.[0]')
+            RELEASE_TAG=$(echo "${REL_JSON}" | jq -r '.tag_name')
+            PRERELEASE=$(echo "${REL_JSON}" | jq -r '.prerelease')
+            PUBLISHED_AT=$(echo "${REL_JSON}" | jq -r '.published_at')
+            UPSTREAM_RELEASE_URL=$(echo "${REL_JSON}" | jq -r '.html_url')
+            UPSTREAM_SHA=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+            BUILD_TIME=$(date -u -d "${PUBLISHED_AT}" +%s)
+          elif [ "${INPUT_TARGET}" = "main" ]; then
+            UPSTREAM_SHA=$(git rev-parse upstream/main)
+            SHORT_MAIN=$(git rev-parse --short=9 "${UPSTREAM_SHA}")
+            RELEASE_TAG="main-${SHORT_MAIN}"
+            PRERELEASE="true"
+            UPSTREAM_RELEASE_URL="https://github.com/${UPSTREAM_REPO}/commit/${UPSTREAM_SHA}"
+          else
+            if [ -z "${INPUT_CUSTOM_REF}" ]; then
+              echo "custom_ref is required when target=custom" >&2
+              exit 1
+            fi
+            git fetch upstream "${INPUT_CUSTOM_REF}" || true
+            UPSTREAM_SHA=$(git rev-parse "${INPUT_CUSTOM_REF}^{commit}")
+            RELEASE_TAG="${INPUT_CUSTOM_REF}"
+            PRERELEASE="true"
+            UPSTREAM_RELEASE_URL="https://github.com/${UPSTREAM_REPO}/tree/${INPUT_CUSTOM_REF}"
+          fi
+
+          UPSTREAM_SHORT=$(git rev-parse --short=9 "${UPSTREAM_SHA}")
+          UPSTREAM_COUNT=$(git rev-list --count "${UPSTREAM_SHA}")
+          MARKER="<!-- hdr-build: upstream=${UPSTREAM_SHA} patch=${PATCH_HASH} -->"
+
+          SHOULD_BUILD="true"
+          if [ "${INPUT_FORCE}" != "true" ]; then
+            EXISTING_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.body' 2>/dev/null || true)
+            if echo "${EXISTING_BODY}" | grep -Fq "${MARKER}"; then
+              echo "Release ${RELEASE_TAG} already up to date (${MARKER}). Skipping build."
+              SHOULD_BUILD="false"
+            fi
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "upstream_sha=${UPSTREAM_SHA}"
+            echo "upstream_short=${UPSTREAM_SHORT}"
+            echo "upstream_count=${UPSTREAM_COUNT}"
+            echo "base_sha=${BASE_SHA}"
+            echo "patch_hash=${PATCH_HASH}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "prerelease=${PRERELEASE}"
+            echo "build_time=${BUILD_TIME}"
+            echo "upstream_release_url=${UPSTREAM_RELEASE_URL}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Target=${INPUT_TARGET} Tag=${RELEASE_TAG} Upstream=${UPSTREAM_SHORT} (+${UPSTREAM_COUNT}) Patch=${PATCH_HASH} Build=${SHOULD_BUILD}"
+
+  build:
+    name: Rebase & Build Android (arm64-v8a)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Rebase HDR patch onto upstream target
+        id: rebase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          BASE_SHA: ${{ needs.check.outputs.base_sha }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+          git fetch upstream --tags --force
+          git fetch origin "${HDR_BRANCH}"
+
+          git checkout -B hdr-build "origin/${HDR_BRANCH}"
+
+          if ! git rebase --onto "${UPSTREAM_SHA}" "${BASE_SHA}" hdr-build; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git rebase --abort || true
+            echo "Rebase conflict on files:"
+            echo "${CONFLICTS}"
+
+            ISSUE_TITLE="[Auto-Sync 冲突] ${RELEASE_TAG} 需要手动合并 HDR 补丁"
+            EXISTING_ISSUE=$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // empty')
+            if [ -z "${EXISTING_ISSUE}" ]; then
+              gh issue create -R "${GITHUB_REPOSITORY}" \
+                --title "${ISSUE_TITLE}" \
+                --body "$(printf '自动同步上游 `%s`（`%s`）并变基 `%s` 时发生合并冲突。\n\n### 冲突文件\n```\n%s\n```\n\n### 构建日志\n%s/actions/runs/%s\n' "${RELEASE_TAG}" "${UPSTREAM_SHA}" "${HDR_BRANCH}" "${CONFLICTS}" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")"
+            fi
+            exit 1
+          fi
+
+          # Update HDR branch on fork if upstream target is ahead of or equal to previous base
+          if git merge-base --is-ancestor "${BASE_SHA}" "${UPSTREAM_SHA}"; then
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/${HDR_BRANCH}")" ]; then
+              git push --force-with-lease origin "HEAD:refs/heads/${HDR_BRANCH}"
+            fi
+          fi
+
+          # Also ensure fork's build commit SHA is captured for tagging
+          echo "built_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "zulu"
+          java-version: "21"
+          cache: "gradle"
+          cache-dependency-path: |
+            android/*.gradle*
+            android/**/gradle-wrapper.properties
+
+      - name: Setup Flutter (from rebased pubspec.yaml)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+          cache: true
+
+      - name: Apply upstream Android patches
+        shell: pwsh
+        run: lib/scripts/patch.ps1 android
+
+      - name: Configure optional release keystore
+        run: |
+          if [ -n "${{ secrets.SIGN_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.SIGN_KEYSTORE_BASE64 }}" | base64 --decode > android/app/key.jks
+            {
+              echo "storeFile=key.jks"
+              echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}"
+              echo "keyAlias=${{ secrets.KEY_ALIAS }}"
+              echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+            } > android/key.properties
+          fi
+
+      - name: Align version metadata with upstream
+        env:
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ needs.check.outputs.upstream_short }}
+          UPSTREAM_COUNT: ${{ needs.check.outputs.upstream_count }}
+          BUILD_TIME: ${{ needs.check.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          BASE_VER=$(grep -E '^\s*version:\s*[0-9.]+' pubspec.yaml | head -n 1 | sed -E 's/^\s*version:\s*([0-9.]+).*/\1/')
+          VERSION_NAME="${BASE_VER}-${UPSTREAM_SHORT}"
+          VERSION_CODE="${UPSTREAM_COUNT}"
+
+          sed -i -E "s|^([[:space:]]*version:[[:space:]]*).*|\1${VERSION_NAME}+${VERSION_CODE}|" pubspec.yaml
+
+          jq -nc \
+            --arg name "${VERSION_NAME}" \
+            --argjson code "${VERSION_CODE}" \
+            --arg hash "${UPSTREAM_SHA}" \
+            --argjson time "${BUILD_TIME}" \
+            '{"pili.name": $name, "pili.code": $code, "pili.hash": $hash, "pili.time": $time}' > pili_release.json
+
+          echo "version=${VERSION_NAME}+${VERSION_CODE}" >> "${GITHUB_ENV}"
+          cat pili_release.json
+
+      - name: Build Android arm64-v8a Release APK
+        run: |
+          flutter build apk --release --target-platform android-arm64 --dart-define-from-file=pili_release.json --no-pub
+          mv build/app/outputs/flutter-apk/app-release.apk "PiliPlus_android_${{ env.version }}_arm64-v8a_hdr.apk"
+          ls -lh "PiliPlus_android_${{ env.version }}_arm64-v8a_hdr.apk"
+
+      - name: Push release tag for exact built commit
+        env:
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          BUILT_SHA: ${{ steps.rebase.outputs.built_sha }}
+        run: |
+          git push --force origin "${BUILT_SHA}:refs/tags/${RELEASE_TAG}"
+
+      - name: Prepare Release Notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ needs.check.outputs.upstream_short }}
+          PATCH_HASH: ${{ needs.check.outputs.patch_hash }}
+          UPSTREAM_RELEASE_URL: ${{ needs.check.outputs.upstream_release_url }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_NOTES=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${RELEASE_TAG}" --jq '.body // empty' 2>/dev/null || true)
+          cat > release_notes.md <<EOF
+          <!-- hdr-build: upstream=${UPSTREAM_SHA} patch=${PATCH_HASH} -->
+          基于上游 [${RELEASE_TAG}](${UPSTREAM_RELEASE_URL})（\`${UPSTREAM_SHORT}\`）自动变基并构建，已内置 **Android HDR 硬件直通**（设置 → 音视频设置 → HDR 硬件直通）。
+
+          - **版本号**：\`${{ env.version }}\`
+          - **架构**：\`arm64-v8a\`
+          - **HDR 补丁指纹**：\`${PATCH_HASH}\`
+          EOF
+          if [ -n "${UPSTREAM_NOTES}" ]; then
+            {
+              echo ""
+              echo "---"
+              echo "### 上游更新日志"
+              echo ""
+              echo "${UPSTREAM_NOTES}"
+            } >> release_notes.md
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.release_tag }}
+          name: "${{ needs.check.outputs.release_tag }} (HDR)"
+          prerelease: ${{ needs.check.outputs.prerelease == 'true' }}
+          body_path: release_notes.md
+          files: PiliPlus_android_*_arm64-v8a_hdr.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Android_arm64-v8a_hdr
+          path: PiliPlus_android_*_arm64-v8a_hdr.apk
+          retention-days: 14
