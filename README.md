@@ -1,3 +1,12 @@
+> [!NOTE]
+> 本仓库为 [bggRGjQaUbCoE/PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) 的自用增强版 Fork，通过 GitHub Actions 自动同步上游版本并云端构建 Android (`arm64-v8a`) APK，安装包见 [Releases](https://github.com/FFDVDGD/PiliPlus/releases)。
+>
+> 相比上游新增特性（补丁位于 [`feat/android-hdr-surface`](https://github.com/FFDVDGD/PiliPlus/tree/feat/android-hdr-surface) 分支）：
+> - **Android HDR 硬件直通**：播放 HDR / 杜比视界视频时可选独立 `SurfaceView` + `mediacodec_embed` 硬件直出，SDR / 超分 / 镜像自动回退常规渲染。
+> - **智能 CDN 选线与自动容灾**：支持多云候选队列、报错/卡顿自动切线与阶梯冷却、仅限 Wi-Fi 的 64KB 轻量测速及分网络持久化在线学习打分，并在播放器设置菜单实时展示当前线路与评分。
+
+---
+
 <div align="center">
     <img width="200" height="200" src="assets/images/logo/logo.png">
 </div>
