@@ -398,10 +398,15 @@ class HeaderControlState extends State<HeaderControl>
                     dense: true,
                     title: const Text('CDN 设置', style: titleStyle),
                     leading: const Icon(MdiIcons.cloudPlusOutline, size: 20),
-                    subtitle: Text(
-                      '当前：${VideoUtils.cdnService.desc}，无法播放请切换',
-                      style: subTitleStyle,
-                    ),
+                    subtitle: Obx(() {
+                      final active = plPlayerController.activeCdnLabel.value;
+                      return Text(
+                        active != null
+                            ? '实际：$active · 偏好：${VideoUtils.cdnService.desc}'
+                            : '当前：${VideoUtils.cdnService.desc}，无法播放请切换',
+                        style: subTitleStyle,
+                      );
+                    }),
                     onTap: () async {
                       Get.back();
                       final result = await showDialog<CDNService>(

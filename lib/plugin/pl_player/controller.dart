@@ -747,6 +747,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _isFailingOver = false;
       _userPaused = false;
       _lastFailoverTime = null;
+      if (dataSource case final NetworkSource src) {
+        final vList = src.videoCandidates;
+        final curUrl = vList.isNotEmpty ? vList.first : src.videoSource;
+        activeCdnLabel.value = CdnAutoSelector.formatActiveRoute(
+          curUrl,
+          index: vList.isNotEmpty ? 0 : null,
+          total: vList.isNotEmpty ? vList.length : null,
+        );
+      } else {
+        activeCdnLabel.value = null;
+      }
       if (_reloadingFromExhaustion) {
         _reloadingFromExhaustion = false;
       } else {
@@ -1025,6 +1036,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool _exhaustedReloaded = false;
   bool _reloadingFromExhaustion = false;
   int _smoothPlaySeconds = 0;
+  final RxnString activeCdnLabel = RxnString();
   Timer? _stallTimer;
   int _stallStartBuffered = 0;
   int _stallStartPosition = 0;
@@ -1199,6 +1211,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final nextUri = _buildPlayUri(nextVideo, nextAudio);
     final shouldPlay = _wantsPlayback;
     final gen = _sourceGeneration;
+
+    if (dataSource case final NetworkSource src) {
+      final total = src.videoCandidates.length;
+      activeCdnLabel.value = CdnAutoSelector.formatActiveRoute(
+        nextVideo,
+        index: total > 0 ? _videoCandidateIdx : null,
+        total: total > 0 ? total : null,
+      );
+    }
 
     SmartDialog.showToast(
       toastMsg,
@@ -2070,6 +2091,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _removeListeners();
+    activeCdnLabel.value = null;
     _positionListeners.clear();
     _statusListeners.clear();
     _stopWakeLockTimer();

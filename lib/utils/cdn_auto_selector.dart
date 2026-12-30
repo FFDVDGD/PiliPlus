@@ -518,6 +518,35 @@ abstract final class CdnAutoSelector {
     return Uri.tryParse(url)?.host;
   }
 
+  /// 返回指定 URL 对应 host 在当前 Wi-Fi 测速缓存中的速度（KB/s），无缓存或过期返回 null
+  static double? cachedSpeedKBpsForUrl(String url) {
+    if (!_hasFreshProbeScores()) return null;
+    final host = _extractHost(url);
+    if (host == null || host.isEmpty) return null;
+    return _hostSpeedKBps[host];
+  }
+
+  /// 格式化当前实际播放线路展示文案，例如 `hw (1/9, 4.2MB/s)` 或 `cos (2/9)`
+  static String formatActiveRoute(
+    String url, {
+    int? index,
+    int? total,
+  }) {
+    final label = shortHostLabel(url);
+    final speedKBps = cachedSpeedKBpsForUrl(url);
+    final parts = <String>[];
+    if (index != null && total != null && total > 1) {
+      parts.add('${index + 1}/$total');
+    }
+    if (speedKBps != null && speedKBps > 0) {
+      final speedStr = speedKBps >= 1024
+          ? '${(speedKBps / 1024).toStringAsFixed(1)}MB/s'
+          : '${speedKBps.toStringAsFixed(0)}KB/s';
+      parts.add(speedStr);
+    }
+    return parts.isEmpty ? label : '$label (${parts.join(', ')})';
+  }
+
   /// 用于 Toast 展示的简短线路名（如 ali / cos / hw / 08c）
   static String shortHostLabel(String url) {
     final host = _extractHost(url);

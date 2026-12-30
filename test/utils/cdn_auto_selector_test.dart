@@ -92,6 +92,14 @@ void main() {
     expect(probeCalls, greaterThan(0));
     expect(Uri.parse(firstRun.first).host, 'upos-sz-mirrorhw.bilivideo.com');
     expect(Uri.parse(firstRun[1]).host, 'upos-sz-mirrorcos.bilivideo.com');
+    expect(
+      CdnAutoSelector.formatActiveRoute(
+        firstRun.first,
+        index: 0,
+        total: firstRun.length,
+      ),
+      'hw (1/${firstRun.length}, 4.1MB/s)',
+    );
 
     // 缓存期内第二次调用应直接命中缓存（不再发测速请求）
     final callsAfterFirst = probeCalls;
