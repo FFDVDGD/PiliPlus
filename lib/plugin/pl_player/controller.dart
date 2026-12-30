@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -36,6 +36,7 @@ import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/android/bindings.g.dart';
 import 'package:PiliPlus/utils/asset_utils.dart';
+import 'package:PiliPlus/utils/cdn_auto_selector.dart';
 import 'package:PiliPlus/utils/desktop/window_controller.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
@@ -737,6 +738,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }) async {
     try {
       _processing = true;
+      _sourceGeneration++;
+      _autoPlay = autoplay;
+      _cancelStallTimer();
+      _videoCandidateIdx = 0;
+      _audioCandidateIdx = 0;
+      _smoothPlaySeconds = 0;
+      _isFailingOver = false;
+      _userPaused = false;
+      _lastFailoverTime = null;
+      if (_reloadingFromExhaustion) {
+        _reloadingFromExhaustion = false;
+      } else {
+        _exhaustedReloaded = false;
+      }
+
       this.isLive = isLive;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
@@ -973,21 +989,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       extras['stream-lavf-o'] = 'request_size=4194304';
     }
 
-    String video = dataSource.videoSource;
+    final video = _buildPlayUri(dataSource.videoSource, dataSource.audioSource);
     if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
-      if (onlyPlayAudio.value) {
-        video = audio;
-      } else {
-        // dely_open need provide length
-        video =
-            ('edl://'
-            '!no_chapters;'
-            // '!delay_open,media_type=video;'
-            '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
-            '!new_stream;!no_chapters;'
-            // '!delay_open,media_type=audio;'
-            '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
-      }
       audioFilterExtras(volume, map: extras);
     }
 
@@ -999,6 +1002,246 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         extras: extras.isEmpty ? null : extras,
       ),
       play: false,
+    );
+  }
+
+  String _buildPlayUri(String videoSource, String? audioSource) {
+    if (audioSource != null && audioSource.isNotEmpty) {
+      if (onlyPlayAudio.value) {
+        return audioSource;
+      }
+      return 'edl://'
+          '!no_chapters;'
+          '%${isFileSource ? utf8.encode(videoSource).length : videoSource.length}%$videoSource;'
+          '!new_stream;!no_chapters;'
+          '%${isFileSource ? utf8.encode(audioSource).length : audioSource.length}%$audioSource';
+    }
+    return videoSource;
+  }
+
+  bool _autoPlay = false;
+  int _videoCandidateIdx = 0;
+  int _audioCandidateIdx = 0;
+  bool _exhaustedReloaded = false;
+  bool _reloadingFromExhaustion = false;
+  int _smoothPlaySeconds = 0;
+  Timer? _stallTimer;
+  int _stallStartBuffered = 0;
+  int _stallStartPosition = 0;
+  DateTime? _lastFailoverTime;
+  bool _isFailingOver = false;
+  bool _userPaused = false;
+  int _sourceGeneration = 0;
+
+  bool get _wantsPlayback => !_userPaused && (playerStatus.isPlaying || _autoPlay);
+
+  void _cancelStallTimer() {
+    _stallTimer?.cancel();
+    _stallTimer = null;
+  }
+
+  void _scheduleStallCheck() {
+    if (_stallTimer != null ||
+        _isFailingOver ||
+        isLive ||
+        dataSource is! NetworkSource ||
+        isSeeking.value ||
+        playerStatus.isCompleted ||
+        !_wantsPlayback) {
+      return;
+    }
+    final gen = _sourceGeneration;
+    _stallStartBuffered = buffered.value;
+    _stallStartPosition = position.value;
+    _stallTimer = Timer(const Duration(seconds: 5), () {
+      _stallTimer = null;
+      if (gen != _sourceGeneration ||
+          _playerCount == 0 ||
+          isLive ||
+          dataSource is! NetworkSource) {
+        return;
+      }
+      if (!isBuffering.value ||
+          isSeeking.value ||
+          playerStatus.isCompleted ||
+          !_wantsPlayback) {
+        return;
+      }
+      // 播放进度仍在推进，不视为卡死
+      if (position.value > _stallStartPosition + 1) {
+        _scheduleStallCheck();
+        return;
+      }
+      // 缓冲仍在明显增长（>=3s），继续等待缓冲完成
+      if (buffered.value >= _stallStartBuffered + 3) {
+        _scheduleStallCheck();
+        return;
+      }
+      _tryFailover(isStall: true);
+    });
+  }
+
+  bool _tryFailover({
+    required bool isStall,
+    bool isAudioError = false,
+  }) {
+    if (isLive || dataSource is! NetworkSource || _playerCount == 0) {
+      return false;
+    }
+    final now = DateTime.now();
+    final minGap = isStall
+        ? const Duration(seconds: 5)
+        : const Duration(milliseconds: 1500);
+    if (_isFailingOver ||
+        (_lastFailoverTime != null &&
+            now.difference(_lastFailoverTime!) < minGap)) {
+      return true;
+    }
+
+    final source = dataSource as NetworkSource;
+    final vList = source.videoCandidates;
+    final aList = source.audioCandidates;
+
+    if ((onlyPlayAudio.value || isAudioError) && aList.isNotEmpty) {
+      final failedAudio = aList[_audioCandidateIdx.clamp(0, aList.length - 1)];
+      CdnAutoSelector.penalizeUrl(failedAudio);
+      if (_audioCandidateIdx + 1 < aList.length) {
+        _audioCandidateIdx++;
+        final nextAudio = aList[_audioCandidateIdx];
+        final curVideo = vList.isNotEmpty
+            ? vList[_videoCandidateIdx.clamp(0, vList.length - 1)]
+            : source.videoSource;
+        _switchMediaUrls(
+          curVideo,
+          nextAudio,
+          toastMsg:
+              '${isStall ? '音频缓冲卡顿' : '音频线路异常'}，已切至 ${CdnAutoSelector.shortHostLabel(nextAudio)} (${_audioCandidateIdx + 1}/${aList.length})',
+        );
+        return true;
+      }
+    }
+
+    if (vList.isNotEmpty) {
+      final failedVideo = vList[_videoCandidateIdx.clamp(0, vList.length - 1)];
+      final failedHost = Uri.tryParse(failedVideo)?.host;
+      CdnAutoSelector.penalizeUrl(failedVideo);
+
+      if (_videoCandidateIdx + 1 < vList.length) {
+        _videoCandidateIdx++;
+        // 若音轨与坏视频线路同 host，也一并推进避免音频卡住
+        if (aList.isNotEmpty &&
+            failedHost != null &&
+            Uri.tryParse(
+                  aList[_audioCandidateIdx.clamp(0, aList.length - 1)],
+                )?.host ==
+                failedHost &&
+            _audioCandidateIdx + 1 < aList.length) {
+          _audioCandidateIdx++;
+        }
+        final nextVideo = vList[_videoCandidateIdx];
+        final nextAudio = aList.isNotEmpty
+            ? aList[_audioCandidateIdx.clamp(0, aList.length - 1)]
+            : source.audioSource;
+        _switchMediaUrls(
+          nextVideo,
+          nextAudio,
+          toastMsg:
+              '${isStall ? '缓冲卡顿' : '线路加载失败'}，已切至 ${CdnAutoSelector.shortHostLabel(nextVideo)} (${_videoCandidateIdx + 1}/${vList.length})',
+        );
+        return true;
+      }
+
+      // 所有候选线路耗尽后，尝试重新请求一次新的 PlayUrl
+      if (!_exhaustedReloaded && source.onCandidatesExhausted != null) {
+        final ctr = _videoPlayerController;
+        final prevMedia =
+            ctr != null && ctr.current.isNotEmpty ? ctr.current.last : null;
+        final currentPos = ctr?.state.position ?? Duration.zero;
+        final resumePos =
+            currentPos > Duration.zero ? currentPos : prevMedia?.start;
+
+        _exhaustedReloaded = true;
+        _reloadingFromExhaustion = true;
+        _lastFailoverTime = now;
+        _cancelStallTimer();
+        SmartDialog.showToast(
+          '备用线路已耗尽，正在重新获取播放地址',
+          displayTime: const Duration(milliseconds: 1200),
+        );
+        unawaited(
+          source.onCandidatesExhausted!(resumePos)
+              .catchError((_) {})
+              .whenComplete(() => _reloadingFromExhaustion = false),
+        );
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  void _switchMediaUrls(
+    String nextVideo,
+    String? nextAudio, {
+    required String toastMsg,
+  }) {
+    final ctr = _videoPlayerController;
+    if (ctr == null || _playerCount == 0) return;
+
+    _isFailingOver = true;
+    _lastFailoverTime = DateTime.now();
+    _cancelStallTimer();
+    _smoothPlaySeconds = 0;
+
+    final prevMedia = ctr.current.isNotEmpty ? ctr.current.last : null;
+    final currentPos = ctr.state.position;
+    final resumePos = currentPos > Duration.zero ? currentPos : prevMedia?.start;
+    final nextUri = _buildPlayUri(nextVideo, nextAudio);
+    final shouldPlay = _wantsPlayback;
+    final gen = _sourceGeneration;
+
+    SmartDialog.showToast(
+      toastMsg,
+      displayTime: const Duration(milliseconds: 1000),
+    );
+
+    Map<String, String>? nextExtras;
+    if (prevMedia?.extras case final prevExtras?) {
+      nextExtras = Map<String, String>.from(prevExtras);
+    }
+    if (!isLive &&
+        VideoUtils.needsAkamaiBoundedRange(
+          nextVideo,
+          nextAudio,
+          onlyAudio: onlyPlayAudio.value,
+        )) {
+      (nextExtras ??= {})['stream-lavf-o'] = 'request_size=4194304';
+    } else {
+      nextExtras?.remove('stream-lavf-o');
+      if (nextExtras != null && nextExtras.isEmpty) {
+        nextExtras = null;
+      }
+    }
+
+    unawaited(
+      ctr
+          .open(
+            Media(
+              nextUri,
+              start: resumePos,
+              extras: nextExtras,
+            ),
+            play: shouldPlay,
+          )
+          .catchError((_) {})
+          .whenComplete(() {
+            if (gen == _sourceGeneration) {
+              _isFailingOver = false;
+              if (isBuffering.value) {
+                _scheduleStallCheck();
+              }
+            }
+          }),
     );
   }
 
@@ -1088,8 +1331,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               _disableAutoEnterPip();
             }
           }
+          if (isBuffering.value) {
+            _scheduleStallCheck();
+          }
         } else {
           playerStatus = .paused;
+          if (!_autoPlay) {
+            _cancelStallTimer();
+          }
           _startWakeLockTimer();
           _disableAutoEnterPip();
           _updateIOSPip();
@@ -1109,6 +1358,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       stream.completed.listen((bool completed) {
         if (completed) {
           playerStatus = .completed;
+          _cancelStallTimer();
           _startWakeLockTimer();
 
           for (final element in _statusListeners) {
@@ -1130,6 +1380,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
           this.position.value = posInSeconds;
 
+          if (!isBuffering.value && playerStatus.isPlaying) {
+            _smoothPlaySeconds++;
+            if (_smoothPlaySeconds >= 10 && _exhaustedReloaded) {
+              _exhaustedReloaded = false;
+            }
+          }
+
           makeHeartBeat(posInSeconds);
         }
 
@@ -1146,6 +1403,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }),
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
+        if (buffering) {
+          _smoothPlaySeconds = 0;
+          _scheduleStallCheck();
+        } else {
+          _cancelStallTimer();
+        }
         if (!playerStatus.isCompleted) {
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1175,21 +1438,54 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
           return;
         }
-        if (event.startsWith("Failed to open https://") ||
-            event.startsWith("Can not open external file https://") ||
-            //tcp: ffurl_read returned 0xdfb9b0bb
-            //tcp: ffurl_read returned 0xffffff99
-            event.startsWith('tcp: ffurl_read returned ')) {
+        final isHardOpenError =
+            event.startsWith('Failed to open http://') ||
+            event.startsWith('Failed to open https://') ||
+            event.startsWith('Can not open external file http://') ||
+            event.startsWith('Can not open external file https://') ||
+            event.contains('HTTP error 403') ||
+            event.contains('HTTP error 404') ||
+            event.contains('HTTP error 5');
+        final isReadError =
+            event.startsWith('tcp: ffurl_read returned ') ||
+            event.startsWith('tls: ');
+
+        if (isHardOpenError || isReadError) {
+          // 读流报错但当前仍有充足前向缓冲时，不贸然打断播放（若耗尽会由卡顿检测接管）
+          if (isReadError &&
+              !isHardOpenError &&
+              !isBuffering.value &&
+              (buffered.value - position.value) > 5) {
+            return;
+          }
+
+          var isAudioError = false;
+          if (dataSource case final NetworkSource src
+              when src.audioCandidates.isNotEmpty) {
+            final curAudio = src.audioCandidates[
+                _audioCandidateIdx.clamp(0, src.audioCandidates.length - 1)];
+            final curVideo = src.videoCandidates.isNotEmpty
+                ? src.videoCandidates[
+                    _videoCandidateIdx.clamp(0, src.videoCandidates.length - 1)]
+                : src.videoSource;
+            final audioHost = Uri.tryParse(curAudio)?.host;
+            final videoHost = Uri.tryParse(curVideo)?.host;
+            if (event.contains(curAudio) ||
+                (audioHost != null &&
+                    audioHost != videoHost &&
+                    event.contains(audioHost))) {
+              isAudioError = true;
+            }
+          }
+
+          if (_tryFailover(isStall: false, isAudioError: isAudioError)) {
+            return;
+          }
+
           EasyThrottle.throttle(
             'controllerStream.error.listen',
             const Duration(milliseconds: 10000),
             () => Timer(const Duration(milliseconds: 3000), () {
-              // if (kDebugMode) {
-              //   debugPrint("isBuffering.value: ${isBuffering.value}");
-              // }
-              // if (kDebugMode) {
-              //   debugPrint("_buffered.value: ${_buffered.value}");
-              // }
               if (isBuffering.value && buffered.value == 0) {
                 SmartDialog.showToast(
                   '视频链接打开失败，重试中',
@@ -1230,6 +1526,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 移除事件监听
   void _removeListeners() {
+    _cancelStallTimer();
+    _sourceGeneration++;
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
     _subscriptions = null;
@@ -1281,6 +1579,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       await seekTo(Duration.zero);
     }
 
+    _userPaused = false;
     await _videoPlayerController?.play();
 
     audioSessionHandler?.setActive(true);
@@ -1290,6 +1589,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    _userPaused = true;
+    _cancelStallTimer();
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -1313,6 +1614,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onSeekStart(int seekFrom) {
+    _cancelStallTimer();
     seekPosition.value = seekFrom;
     isSeeking.value = true;
   }
@@ -1322,6 +1624,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     hasToasted = false;
     isSeeking.value = false;
     hideTaskControls();
+    if (isBuffering.value) {
+      _scheduleStallCheck();
+    }
   }
 
   final RxBool volumeIndicator = false.obs;

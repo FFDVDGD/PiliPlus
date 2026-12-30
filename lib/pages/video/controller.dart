@@ -53,6 +53,7 @@ import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
 import 'package:PiliPlus/utils/accounts.dart';
+import 'package:PiliPlus/utils/cdn_auto_selector.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -139,6 +140,8 @@ class VideoDetailController extends GetxController
   late VideoItem firstVideo;
   String? videoUrl;
   String? audioUrl;
+  List<String> videoCandidates = const [];
+  List<String> audioCandidates = const [];
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -684,7 +687,10 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+    videoCandidates = CdnAutoSelector.buildCandidates(firstVideo.playUrls);
+    videoUrl = videoCandidates.isNotEmpty
+        ? videoCandidates.first
+        : VideoUtils.getCdnUrl(firstVideo.playUrls);
 
     /// 根据currentAudioQa 重新设置audioUrl
     if (currentAudioQa != null) {
@@ -692,7 +698,15 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+      audioCandidates = CdnAutoSelector.buildCandidates(
+        firstAudio.playUrls,
+        isAudio: true,
+      );
+      audioUrl = audioCandidates.isNotEmpty
+          ? audioCandidates.first
+          : VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+    } else {
+      audioCandidates = const [];
     }
 
     playerInit();
@@ -726,7 +740,19 @@ class VideoDetailController extends GetxController
     await plPlayerController.setDataSource(
       isFileSource
           ? FileSource.fromEntry(entry)
-          : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl),
+          : NetworkSource(
+              videoSource: videoUrl!,
+              audioSource: audioUrl,
+              videoCandidates: videoCandidates,
+              audioCandidates: audioCandidates,
+              onCandidatesExhausted: (resumePos) {
+                if (isClosed) return Future.value();
+                if (resumePos != null && resumePos > Duration.zero) {
+                  playedTime = resumePos;
+                }
+                return queryVideoUrl(fromReset: true);
+              },
+            ),
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -894,11 +920,19 @@ class VideoDetailController extends GetxController
               sb.write('%${video.length}%$video,length=${i.length! / 1000};');
             }
             videoUrl = sb.toString();
+            videoCandidates = const [];
           } else {
-            videoUrl = VideoUtils.getCdnUrl(durl.single.playUrls);
+            videoCandidates = await CdnAutoSelector.resolveVideoCandidates(
+              durl.single.playUrls,
+            );
+            if (isClosed) return;
+            videoUrl = videoCandidates.isNotEmpty
+                ? videoCandidates.first
+                : VideoUtils.getCdnUrl(durl.single.playUrls);
           }
 
           audioUrl = '';
+          audioCandidates = const [];
 
           // 实际为FLV/MP4格式，但已被淘汰，这里仅做兜底处理
           final videoQuality = VideoQuality.fromFormat(
@@ -953,7 +987,13 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+      videoCandidates = await CdnAutoSelector.resolveVideoCandidates(
+        firstVideo.playUrls,
+      );
+      if (isClosed) return;
+      videoUrl = videoCandidates.isNotEmpty
+          ? videoCandidates.first
+          : VideoUtils.getCdnUrl(firstVideo.playUrls);
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -962,10 +1002,17 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+        audioCandidates = CdnAutoSelector.buildCandidates(
+          firstAudio.playUrls,
+          isAudio: true,
+        );
+        audioUrl = audioCandidates.isNotEmpty
+            ? audioCandidates.first
+            : VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
+        audioCandidates = const [];
       }
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
@@ -1271,6 +1318,8 @@ class VideoDetailController extends GetxController
     defaultST = null;
     videoUrl = null;
     audioUrl = null;
+    videoCandidates = const [];
+    audioCandidates = const [];
 
     // danmaku
     savedDanmaku = null;
@@ -1573,6 +1622,8 @@ class VideoDetailController extends GetxController
               Get.back();
               this.videoUrl = videoUrl;
               this.audioUrl = audioUrl;
+              videoCandidates = const [];
+              audioCandidates = const [];
               playerInit();
             },
             child: const Text('确定'),
