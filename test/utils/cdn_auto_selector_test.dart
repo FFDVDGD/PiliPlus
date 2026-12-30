@@ -10,11 +10,18 @@ void main() {
       'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/01/02/12345.m4s?os=upos&sign=xyz';
   const cosUrl =
       'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/01/02/12345.m4s?os=upos&sign=xyz';
+  const hwUrl =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/01/02/12345.m4s?os=upos&sign=xyz';
   const akamaiUrl =
       'https://upos-hz-mirrorakam.akamaized.net/upgcxcode/01/02/12345.m4s?hdnts=exp=999';
 
+  String? fakeStorage;
+
   setUp(() {
+    fakeStorage = null;
     CdnAutoSelector.resetForTest();
+    CdnAutoSelector.storageRead = () => fakeStorage;
+    CdnAutoSelector.storageWrite = (v) async => fakeStorage = v;
     VideoUtils.cdnService = CDNService.backupUrl;
     VideoUtils.disableAudioCDN = false;
   });
@@ -26,7 +33,6 @@ void main() {
 
     expect(list.first, aliUrl);
     expect(list[1], cosUrl);
-    // 多云池应自动补齐 hw / 08c 等不同云节点
     expect(
       list.any((u) => u.contains('upos-sz-mirrorhw.bilivideo.com')),
       isTrue,
@@ -35,43 +41,70 @@ void main() {
       list.any((u) => u.contains('upos-sz-mirror08c.bilivideo.com')),
       isTrue,
     );
-    // host 不重复
     final hosts = list.map((u) => Uri.parse(u).host).toList();
     expect(hosts.toSet().length, hosts.length);
   });
 
-  test('penalizeUrl pushes bad host to tail until cooldown expires', () {
+  test('stepped cooldown escalates on repeated failures and resets on smooth playback', () {
     var now = DateTime(2026, 1, 1, 12, 0, 0);
     CdnAutoSelector.clock = () => now;
 
-    CdnAutoSelector.penalizeUrl(aliUrl);
+    // 第 1 次卡顿：3 分钟冷却
+    CdnAutoSelector.recordPlaybackFailure(aliUrl, isStall: true);
     expect(CdnAutoSelector.isHostPenalized('upos-sz-mirrorali.bilivideo.com'), isTrue);
-
-    final afterPenalty = CdnAutoSelector.buildCandidates([aliUrl, cosUrl]);
-    expect(afterPenalty.first, cosUrl);
-    expect(afterPenalty.last, aliUrl);
-
-    // 11 分钟后冷却过期，恢复正常顺序
-    now = now.add(const Duration(minutes: 11));
+    now = now.add(const Duration(minutes: 4));
     expect(CdnAutoSelector.isHostPenalized('upos-sz-mirrorali.bilivideo.com'), isFalse);
-    final afterExpire = CdnAutoSelector.buildCandidates([aliUrl, cosUrl]);
-    expect(afterExpire.first, aliUrl);
+
+    // 第 2 次失败：10 分钟冷却
+    CdnAutoSelector.recordPlaybackFailure(aliUrl, isStall: false);
+    now = now.add(const Duration(minutes: 5));
+    expect(CdnAutoSelector.isHostPenalized('upos-sz-mirrorali.bilivideo.com'), isTrue);
+    now = now.add(const Duration(minutes: 6));
+    expect(CdnAutoSelector.isHostPenalized('upos-sz-mirrorali.bilivideo.com'), isFalse);
+
+    // 冷却过期后仍有连续失败软惩罚，排在未失败节点之后
+    final afterCooldown = CdnAutoSelector.buildCandidates([aliUrl, cosUrl]);
+    expect(afterCooldown.first, cosUrl);
+
+    // 真实流畅播放后恢复权重并清零连续失败
+    CdnAutoSelector.recordPlaybackSuccess(aliUrl, weight: 3.0);
+    CdnAutoSelector.recordPlaybackStart(aliUrl, ttffMs: 350);
+    expect(CdnAutoSelector.learnedWeightForUrl(aliUrl), greaterThan(60.0));
   });
 
-  test('resolveVideoCandidates skips probing on cellular (non-Wi-Fi)', () async {
-    var probeCalls = 0;
+  test('cellular skips probing and learns from real playback feedback with persistence', () async {
+    var now = DateTime(2026, 1, 1, 12, 0, 0);
+    CdnAutoSelector.clock = () => now;
     CdnAutoSelector.isWiFiChecker = () async => false;
-    CdnAutoSelector.customProbeRunner = (url) async {
+
+    var probeCalls = 0;
+    CdnAutoSelector.customProbeRunner = (_) async {
       probeCalls++;
       return 5000.0;
     };
 
-    final list = await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
+    final initial = await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
     expect(probeCalls, 0);
-    expect(list.first, aliUrl);
+    expect(CdnAutoSelector.currentBucket, 'cellular');
+    expect(initial.first, aliUrl);
+
+    // 蜂窝网下 cos 连续流畅播放 + 快起播，ali 出现卡顿
+    CdnAutoSelector.recordPlaybackFailure(aliUrl, isStall: true);
+    CdnAutoSelector.recordPlaybackStart(cosUrl, ttffMs: 400);
+    CdnAutoSelector.recordPlaybackSuccess(cosUrl);
+    await CdnAutoSelector.flushPersistForTest();
+    expect(fakeStorage, isNotNull);
+
+    // 模拟杀后台重启 App：保留 fakeStorage，重置内存状态
+    CdnAutoSelector.resetForTest(keepStorage: true);
+    CdnAutoSelector.clock = () => now.add(const Duration(minutes: 30));
+    CdnAutoSelector.isWiFiChecker = () async => false;
+
+    final afterRestart = await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
+    expect(afterRestart.first, cosUrl);
   });
 
-  test('resolveVideoCandidates probes on Wi-Fi and ranks fastest host first', () async {
+  test('Wi-Fi probes on cold start, ranks fastest + reliable, and isolates from cellular bucket', () async {
     var now = DateTime(2026, 1, 1, 12, 0, 0);
     CdnAutoSelector.clock = () => now;
     CdnAutoSelector.isWiFiChecker = () async => true;
@@ -91,29 +124,41 @@ void main() {
     final firstRun = await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
     expect(probeCalls, greaterThan(0));
     expect(Uri.parse(firstRun.first).host, 'upos-sz-mirrorhw.bilivideo.com');
-    expect(Uri.parse(firstRun[1]).host, 'upos-sz-mirrorcos.bilivideo.com');
     expect(
       CdnAutoSelector.formatActiveRoute(
         firstRun.first,
         index: 0,
         total: firstRun.length,
       ),
-      'hw (1/${firstRun.length}, 4.1MB/s)',
+      contains('hw (1/${firstRun.length}, 4.1MB/s,'),
     );
 
-    // 缓存期内第二次调用应直接命中缓存（不再发测速请求）
-    final callsAfterFirst = probeCalls;
-    final secondRun = await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
-    expect(probeCalls, callsAfterFirst);
-    expect(Uri.parse(secondRun.first).host, 'upos-sz-mirrorhw.bilivideo.com');
+    // 真实卡顿（哪怕之前 64KB 探针很快）应立刻拉低 hw 权重，切换到 cos
+    CdnAutoSelector.recordPlaybackFailure(hwUrl, isStall: true);
+    final afterStall = CdnAutoSelector.buildCandidates([aliUrl, cosUrl]);
+    expect(Uri.parse(afterStall.first).host, 'upos-sz-mirrorcos.bilivideo.com');
 
-    // 网络切换后清空缓存并重新测速
-    CdnAutoSelector.onNetworkChanged();
-    await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
-    expect(probeCalls, greaterThan(callsAfterFirst));
+    // 切到蜂窝桶后，Wi-Fi 的探针和卡顿不会污染蜂窝桶
+    CdnAutoSelector.isWiFiChecker = () async => false;
+    final cellularRun = await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
+    expect(CdnAutoSelector.currentBucket, 'cellular');
+    expect(cellularRun.first, aliUrl);
   });
 
-  test('manual CDN selection overrides probe until penalized', () async {
+  test('time decay gradually restores old failures', () {
+    var now = DateTime(2026, 1, 1, 12, 0, 0);
+    CdnAutoSelector.clock = () => now;
+
+    CdnAutoSelector.recordPlaybackFailure(aliUrl, isStall: false);
+    final wImmediately = CdnAutoSelector.learnedWeightForUrl(aliUrl)!;
+
+    // 24 小时后失败记录和连续失败计数应明显衰减回升
+    now = now.add(const Duration(hours: 24));
+    final wAfterDay = CdnAutoSelector.learnedWeightForUrl(aliUrl)!;
+    expect(wAfterDay, greaterThan(wImmediately + 10.0));
+  });
+
+  test('manual CDN selection overrides learned ranking until failure', () async {
     CdnAutoSelector.isWiFiChecker = () async => true;
     CdnAutoSelector.customProbeRunner = (url) async {
       final host = Uri.parse(url).host;
@@ -122,14 +167,12 @@ void main() {
 
     await CdnAutoSelector.resolveVideoCandidates([aliUrl, cosUrl]);
 
-    // 用户手动切到 ali，即使之前测速 hw 更快，也应立刻尊重用户手动选择
     VideoUtils.cdnService = CDNService.ali;
     CdnAutoSelector.onManualCdnSelected(CDNService.ali);
     final manualList = CdnAutoSelector.buildCandidates([aliUrl, cosUrl]);
     expect(Uri.parse(manualList.first).host, 'upos-sz-mirrorali.bilivideo.com');
 
-    // 如果手动选的 ali 后面挂了，冷却后应立刻切回最快的 hw
-    CdnAutoSelector.penalizeUrl(aliUrl);
+    CdnAutoSelector.recordPlaybackFailure(aliUrl, isStall: true);
     final fallbackList = CdnAutoSelector.buildCandidates([aliUrl, cosUrl]);
     expect(Uri.parse(fallbackList.first).host, 'upos-sz-mirrorhw.bilivideo.com');
   });

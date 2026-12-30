@@ -744,12 +744,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _videoCandidateIdx = 0;
       _audioCandidateIdx = 0;
       _smoothPlaySeconds = 0;
+      _loadStartTime = (!isLive && dataSource is NetworkSource)
+          ? DateTime.now()
+          : null;
       _isFailingOver = false;
       _userPaused = false;
       _lastFailoverTime = null;
-      if (dataSource case final NetworkSource src) {
-        final vList = src.videoCandidates;
-        final curUrl = vList.isNotEmpty ? vList.first : src.videoSource;
+      if (!isLive && dataSource is NetworkSource) {
+        final vList = dataSource.videoCandidates;
+        final curUrl = vList.isNotEmpty ? vList.first : dataSource.videoSource;
         activeCdnLabel.value = CdnAutoSelector.formatActiveRoute(
           curUrl,
           index: vList.isNotEmpty ? 0 : null,
@@ -1041,11 +1044,41 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   int _stallStartBuffered = 0;
   int _stallStartPosition = 0;
   DateTime? _lastFailoverTime;
+  DateTime? _loadStartTime;
   bool _isFailingOver = false;
   bool _userPaused = false;
   int _sourceGeneration = 0;
 
   bool get _wantsPlayback => !_userPaused && (playerStatus.isPlaying || _autoPlay);
+
+  String? get _currentActiveVideoUrl {
+    if (isLive) return null;
+    if (dataSource case final NetworkSource src) {
+      final vList = src.videoCandidates;
+      return vList.isNotEmpty
+          ? vList[_videoCandidateIdx.clamp(0, vList.length - 1)]
+          : src.videoSource;
+    }
+    return null;
+  }
+
+  void _refreshActiveCdnLabel() {
+    if (isLive) {
+      activeCdnLabel.value = null;
+      return;
+    }
+    if (dataSource case final NetworkSource src) {
+      final vList = src.videoCandidates;
+      final curUrl = vList.isNotEmpty
+          ? vList[_videoCandidateIdx.clamp(0, vList.length - 1)]
+          : src.videoSource;
+      activeCdnLabel.value = CdnAutoSelector.formatActiveRoute(
+        curUrl,
+        index: vList.isNotEmpty ? _videoCandidateIdx : null,
+        total: vList.isNotEmpty ? vList.length : null,
+      );
+    }
+  }
 
   void _cancelStallTimer() {
     _stallTimer?.cancel();
@@ -1116,7 +1149,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     if ((onlyPlayAudio.value || isAudioError) && aList.isNotEmpty) {
       final failedAudio = aList[_audioCandidateIdx.clamp(0, aList.length - 1)];
-      CdnAutoSelector.penalizeUrl(failedAudio);
+      CdnAutoSelector.recordPlaybackFailure(failedAudio, isStall: isStall);
       if (_audioCandidateIdx + 1 < aList.length) {
         _audioCandidateIdx++;
         final nextAudio = aList[_audioCandidateIdx];
@@ -1136,7 +1169,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (vList.isNotEmpty) {
       final failedVideo = vList[_videoCandidateIdx.clamp(0, vList.length - 1)];
       final failedHost = Uri.tryParse(failedVideo)?.host;
-      CdnAutoSelector.penalizeUrl(failedVideo);
+      CdnAutoSelector.recordPlaybackFailure(failedVideo, isStall: isStall);
 
       if (_videoCandidateIdx + 1 < vList.length) {
         _videoCandidateIdx++;
@@ -1202,6 +1235,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     _isFailingOver = true;
     _lastFailoverTime = DateTime.now();
+    _loadStartTime = DateTime.now();
     _cancelStallTimer();
     _smoothPlaySeconds = 0;
 
@@ -1212,14 +1246,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final shouldPlay = _wantsPlayback;
     final gen = _sourceGeneration;
 
-    if (dataSource case final NetworkSource src) {
-      final total = src.videoCandidates.length;
-      activeCdnLabel.value = CdnAutoSelector.formatActiveRoute(
-        nextVideo,
-        index: total > 0 ? _videoCandidateIdx : null,
-        total: total > 0 ? total : null,
-      );
-    }
+    _refreshActiveCdnLabel();
 
     SmartDialog.showToast(
       toastMsg,
@@ -1402,9 +1429,22 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           this.position.value = posInSeconds;
 
           if (!isBuffering.value && playerStatus.isPlaying) {
+            final activeUrl = _currentActiveVideoUrl;
+            if (activeUrl != null && _loadStartTime != null) {
+              final ttffMs =
+                  DateTime.now().difference(_loadStartTime!).inMilliseconds;
+              _loadStartTime = null;
+              CdnAutoSelector.recordPlaybackStart(activeUrl, ttffMs: ttffMs);
+              _refreshActiveCdnLabel();
+            }
             _smoothPlaySeconds++;
             if (_smoothPlaySeconds >= 10 && _exhaustedReloaded) {
               _exhaustedReloaded = false;
+            }
+            if (activeUrl != null &&
+                (_smoothPlaySeconds == 20 || _smoothPlaySeconds == 60)) {
+              CdnAutoSelector.recordPlaybackSuccess(activeUrl);
+              _refreshActiveCdnLabel();
             }
           }
 
@@ -1548,6 +1588,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 移除事件监听
   void _removeListeners() {
     _cancelStallTimer();
+    _loadStartTime = null;
     _sourceGeneration++;
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
@@ -1611,6 +1652,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
     _userPaused = true;
+    _loadStartTime = null;
     _cancelStallTimer();
     await _videoPlayerController?.pause();
     playerStatus = .paused;
